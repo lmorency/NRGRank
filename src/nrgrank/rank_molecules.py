@@ -6,6 +6,14 @@ import argparse
 import math as m
 import pickle
 from nrgrank.general_functions import write_pdb
+from nrgrank.grid_prioritize import score_grid_points, prioritize_grid_points
+from nrgrank.spectrophore import (
+    compute_spectrophore_from_cf,
+    compute_spectrophore_from_ligand,
+    spectrophore_tanimoto,
+    ICO_NORMALS,
+    RADIAL_SHELLS,
+)
 
 # def njit(njit):
 #     return njit
@@ -225,7 +233,11 @@ def main(target_name, preprocessed_target_path, preprocessed_ligand_path, result
         'POSES_SAVED_PER_MOLECULE': 1,
         'WRITE_LIGAND_TEST_DOTS': False,
         'VERBOSE': False,
-        'SAVE_TOTAL_TIME': False
+        'SAVE_TOTAL_TIME': False,
+        'PRIORITIZE_GRID': False,
+        'GRID_TOP_K_PERCENT': 50,
+        'USE_SPECTROPHORE_FILTER': False,
+        'SPECTROPHORE_THRESHOLD': 0.3
     }
     params_dict = params_dict_default.copy()
     params_dict.update(user_config)
@@ -287,6 +299,18 @@ def main(target_name, preprocessed_target_path, preprocessed_ligand_path, result
     binding_site_grid = np.load(os.path.join(preprocessed_target_path, f"ligand_test_dots_{test_dot_separation}.npy"))
     precalculated_cf_list = np.load(os.path.join(preprocessed_target_path, f"cf_list.npy"))
 
+    # ── Grid prioritization: filter to top-K% most favorable grid points ──
+    if params_dict['PRIORITIZE_GRID']:
+        _cell_width = np.load(os.path.join(preprocessed_target_path, 'index_cube_cell_width.npy'))
+        _min_xyz = np.load(os.path.join(preprocessed_target_path, 'index_cube_min_xyz.npy'))
+        _grid_scores = score_grid_points(precalculated_cf_list)
+        _top_k = params_dict['GRID_TOP_K_PERCENT']
+        _n_original = len(binding_site_grid)
+        binding_site_grid, _kept_idx, _pt_scores = prioritize_grid_points(
+            binding_site_grid, _grid_scores, _min_xyz, _cell_width, _top_k)
+        info_lines.append(f"REMARK Grid prioritization: top {_top_k}% "
+                          f"({len(binding_site_grid)} of {_n_original} points)")
+
     if use_clash:
         load_range_list = np.load(os.path.join(preprocessed_target_path, "bd_site_cuboid_coord_range_array.npy"))
         clash_list = np.load(os.path.join(preprocessed_target_path, f"clash_list_{clash_dot_distance}.npy"))
@@ -324,11 +348,36 @@ def main(target_name, preprocessed_target_path, preprocessed_ligand_path, result
         print("\n".join(info_lines))
     min_xyz = np.load(os.path.join(preprocessed_target_path, 'index_cube_min_xyz.npy'))
 
+    # ── Spectrophore pre-filter: compute binding site spectrophore once ──
+    _use_spectrophore = params_dict['USE_SPECTROPHORE_FILTER']
+    _spectrophore_threshold = params_dict['SPECTROPHORE_THRESHOLD']
+    _site_spectrophore = None
+    _n_filtered = 0
+    if _use_spectrophore:
+        _site_center = np.mean(binding_site_grid, axis=0).astype(np.float32)
+        _site_spectrophore = compute_spectrophore_from_cf(
+            precalculated_cf_list, binding_site_grid, _site_center,
+            min_xyz, cell_width, ICO_NORMALS, RADIAL_SHELLS)
+        info_lines.append(f"REMARK Spectrophore filter: threshold={_spectrophore_threshold}")
+
     for i, molecule in enumerate(atoms_per_molecule_array):
         time_molecule_start = timeit.default_timer()
         molecule_atom_count = atoms_per_molecule_array[i]
         molecule_atom_xyz = atom_xyz_array[i][0:molecule_atom_count]
         molecule_atom_types = atom_type_array[i][0:molecule_atom_count]
+
+        # ── Spectrophore pre-filter: skip clearly incompatible ligands ──
+        if _use_spectrophore and _site_spectrophore is not None:
+            _lig_center = np.mean(molecule_atom_xyz, axis=0).astype(np.float32)
+            _lig_spectrophore = compute_spectrophore_from_ligand(
+                molecule_atom_xyz, molecule_atom_types, molecule_atom_count,
+                _lig_center, ICO_NORMALS, RADIAL_SHELLS)
+            _sim = spectrophore_tanimoto(_site_spectrophore, _lig_spectrophore)
+            if _sim < _spectrophore_threshold:
+                cfs_list_by_ligand[i] = default_cf
+                _n_filtered += 1
+                continue
+
         molecule_rotations = rotate_ligand(molecule_atom_xyz, ligand_rotations_per_axis)
         num_atoms = len(molecule_rotations[0])
         if not use_clash:
